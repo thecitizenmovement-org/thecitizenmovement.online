@@ -531,6 +531,96 @@ async def supabase_upsert_valid(target, target_type, verified_via, details,
 
 
 # ---------------------------------------------------------------------------
+# scam_reports (store dashboard) — list / open-cases / insert
+# ---------------------------------------------------------------------------
+# The store's Scam Intel dashboard (scam-intel.html) used to read and
+# write `scam_reports` directly with the anon key. RLS now blocks anon
+# on all scam-intel tables (Dec 1 lockdown, founder's call), so the
+# page goes through these backend helpers instead. The service_role
+# key bypasses RLS; the three endpoints below are PUBLIC (no bearer
+# token) — see the endpoint section for the auth reasoning.
+REPORT_COLUMNS = (
+    "target,target_type,location,country,is_voip,case_status,notes,scan_date"
+)
+OPEN_CASE_COLUMNS = (
+    "target,target_type,location,is_voip,scan_date,case_status,notes"
+)
+
+
+async def supabase_lookup_reports(target):
+    """Rows in `scam_reports` matching target (case-insensitive exact
+    match, same as /scam/check), newest first. Returns the list
+    (possibly empty) or None if Supabase is not configured / the read
+    fails."""
+    if not _supabase_configured():
+        return None
+    try:
+        async with _make_http_client() as client:
+            resp = await client.get(
+                f"{SUPABASE_URL}/rest/v1/scam_reports",
+                headers=_supabase_headers(),
+                params={
+                    "select": REPORT_COLUMNS,
+                    "target": f"ilike.{target}",
+                    "order": "scan_date.desc",
+                },
+            )
+            resp.raise_for_status()
+            return resp.json()
+    except Exception:
+        return None
+
+
+async def supabase_list_open_reports():
+    """Open cases from the `open_cases` view, newest first, max 25.
+    Returns the list (possibly empty) or None if Supabase is not
+    configured / the read fails."""
+    if not _supabase_configured():
+        return None
+    try:
+        async with _make_http_client() as client:
+            resp = await client.get(
+                f"{SUPABASE_URL}/rest/v1/open_cases",
+                headers=_supabase_headers(),
+                params={
+                    "select": OPEN_CASE_COLUMNS,
+                    "order": "scan_date.desc",
+                    "limit": 25,
+                },
+            )
+            resp.raise_for_status()
+            return resp.json()
+    except Exception:
+        return None
+
+
+async def supabase_insert_report(target, target_type, location, notes):
+    """Insert one row into `scam_reports` with case_status forced to
+    "open". Returns the created row or None if Supabase is not
+    configured / the insert fails."""
+    if not _supabase_configured():
+        return None
+    try:
+        async with _make_http_client() as client:
+            resp = await client.post(
+                f"{SUPABASE_URL}/rest/v1/scam_reports",
+                headers=_supabase_headers(),
+                json={
+                    "target": target,
+                    "target_type": target_type,
+                    "location": location,
+                    "notes": notes,
+                    "case_status": "open",
+                },
+            )
+            resp.raise_for_status()
+            rows = resp.json()
+            return rows[0] if rows else None
+    except Exception:
+        return None
+
+
+# ---------------------------------------------------------------------------
 # Phone Number Module (Phase 1.4) — verified_numbers / questionable_numbers
 # ---------------------------------------------------------------------------
 def _number_tables_error():
@@ -2030,6 +2120,81 @@ async def api_scam_check(
             "verified_scam": row,
         }
     return {"target": target, "known_scam": False, "verified_scam": None}
+
+
+# ---------------------------------------------------------------------------
+# scam_reports (store dashboard) — PUBLIC endpoints, no bearer token
+# ---------------------------------------------------------------------------
+# Auth: these three are intentionally public. The store dashboard is a
+# static public page — it has no token to send, and embedding the
+# backend bearer token in it would expose every token-gated endpoint
+# (scans burn paid quota; /number/verify promotes numbers). A
+# citizen-members JWT cannot authorize against this project (different
+# project, different JWT secret — see the Nov 21 RLS draft). Public
+# read matches the dashboard's design (anyone can check a number
+# against the shared scam database); public insert matches the old
+# anon-insert behaviour, now with server-side validation instead of
+# direct table access. RLS stays ON for the tables — the service_role
+# key is the only thing that reads/writes them. Every other endpoint
+# keeps require_token.
+@app.get("/scam/reports")
+async def api_scam_reports_list(
+    target: str = Query(..., min_length=1, max_length=253),
+):
+    """List `scam_reports` rows for one target (page's check)."""
+    target = target.strip()
+    if not target:
+        return _bad_request("Missing target.")
+    rows = await supabase_lookup_reports(target)
+    if rows is None:
+        raise HTTPException(status_code=502, detail="Could not read from Supabase.")
+    return {"target": target, "reports": rows}
+
+
+@app.get("/scam/reports/open")
+async def api_scam_reports_open():
+    """List open cases from the `open_cases` view (max 25, newest first)."""
+    rows = await supabase_list_open_reports()
+    if rows is None:
+        raise HTTPException(status_code=502, detail="Could not read from Supabase.")
+    return {"reports": rows}
+
+
+@app.post("/scam/reports")
+async def api_scam_reports_create(request: Request):
+    """Log one scam report into `scam_reports` (page's log-a-scam).
+    case_status is forced to "open" — the caller cannot set it."""
+    data = await request.json() if request.headers.get("content-type", "").startswith("application/json") else {}
+    target = (data.get("target") or "").strip()
+    target_type = (data.get("target_type") or "").strip().lower()
+    location = (data.get("location") or "").strip()
+    notes = (data.get("notes") or "").strip()
+    if target_type not in ("phone", "domain", "email", "other"):
+        return _bad_request("target_type must be phone, domain, email, or other.")
+    kind = "phone" if target_type == "phone" else (
+        "email" if target_type == "email" else (
+            "domain" if target_type == "domain" else "other"))
+    if kind != "other" and not validate_target(kind, target):
+        return _bad_request(f"Invalid {target_type} target.")
+    if kind == "other" and (not target or len(target) > 253):
+        return _bad_request("Invalid target.")
+    if len(location) > 253:
+        return _bad_request("Location is too long (max 253 characters).")
+    if len(notes) > 4000:
+        return _bad_request("Notes are too long (max 4000 characters).")
+    row = await supabase_insert_report(
+        target, target_type, location or None, notes or None)
+    if row is None:
+        raise HTTPException(status_code=502, detail="Could not write to Supabase.")
+    return {
+        "id": row.get("id"),
+        "target": row.get("target"),
+        "target_type": row.get("target_type"),
+        "location": row.get("location"),
+        "case_status": row.get("case_status"),
+        "notes": row.get("notes"),
+        "scan_date": row.get("scan_date"),
+    }
 
 
 # ---------------------------------------------------------------------------
