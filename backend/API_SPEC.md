@@ -6,7 +6,9 @@ a small VPS/container (see README.md).
 
 ## Auth
 
-Every endpoint except `GET /health` requires a bearer token:
+Every endpoint except `GET /health` and the three public
+`GET /scam/reports`, `GET /scam/reports/open`, `POST /scam/reports`
+endpoints requires a bearer token:
 
 ```
 Authorization: Bearer <SCAMINTEL_API_TOKEN>
@@ -16,6 +18,18 @@ Authorization: Bearer <SCAMINTEL_API_TOKEN>
 - Supabase JWT verification replaces this bearer token in Phase 2 — not now.
 - The token is set via the `SCAMINTEL_API_TOKEN` environment variable. If
   unset, the service generates a random one per run and prints it once.
+- The three `/scam/reports` endpoints are intentionally public (no
+  token). The store's Scam Intel dashboard is a static public page —
+  it has no token to send, and embedding the backend bearer token in
+  it would expose every token-gated endpoint (scans burn paid quota;
+  `/number/verify` promotes numbers). A citizen-members JWT cannot
+  authorize against this project (different project, different JWT
+  secret — see the Nov 21 RLS draft). Public read matches the
+  dashboard's design (anyone can check a number against the shared
+  scam database); public insert matches the old anon-insert behaviour,
+  now with server-side validation instead of direct table access. RLS
+  stays ON for the tables — the service_role key is the only thing
+  that reads/writes them.
 
 ## Common behaviour
 
@@ -347,6 +361,104 @@ or, when not found:
 
 Errors: `401` bad/missing token. `422` missing/empty `target` query param.
 
+### GET /scam/reports?target=... (public, no token)
+
+List the rows in `scam_reports` for one target — the store dashboard's
+check. Case-insensitive exact match, newest first. This is what the
+dashboard used to read directly with the anon key; RLS now blocks
+anon on the table (Dec 1 lockdown), so the page calls this instead.
+
+Request: `GET /scam/reports?target=%2B18337924419`
+
+Response `200`:
+```json
+{
+  "target": "+18337924419",
+  "reports": [
+    {
+      "target": "+18337924419",
+      "target_type": "phone",
+      "location": null,
+      "country": null,
+      "is_voip": null,
+      "case_status": "open",
+      "notes": null,
+      "scan_date": "2026-12-09T..."
+    }
+  ]
+}
+```
+Empty when the target has no reports: `{ "target": "...", "reports": [] }`.
+
+Errors: `400` missing/empty `target`. `422` missing `target` query
+param. `502` could not read from Supabase. No `401` — this endpoint
+takes no token.
+
+### GET /scam/reports/open (public, no token)
+
+List open cases from the `open_cases` view — the store dashboard's
+open-cases list. Newest first, max 25.
+
+Request: `GET /scam/reports/open`
+
+Response `200`:
+```json
+{
+  "reports": [
+    {
+      "target": "+18337924419",
+      "target_type": "phone",
+      "location": null,
+      "is_voip": null,
+      "scan_date": "2026-12-09T...",
+      "case_status": "open",
+      "notes": null
+    }
+  ]
+}
+```
+
+Errors: `502` could not read from Supabase. No `401` — this endpoint
+takes no token.
+
+### POST /scam/reports (public, no token)
+
+Log one scam report into `scam_reports` — the store dashboard's
+log-a-scam. `case_status` is forced to `"open"`; the caller cannot
+set it.
+
+Request:
+```json
+{
+  "target": "+15550101",
+  "target_type": "phone",
+  "location": "California",
+  "notes": "Called claiming to be the IRS."
+}
+```
+
+- `target_type` must be one of `phone`, `domain`, `email`, `other`.
+- `target` is validated the same way as the matching scan endpoint
+  (`other` only needs a non-empty string, max 253 chars).
+- `location` optional, max 253 characters. `notes` optional, max
+  4000 characters.
+
+Response `200` (the created row):
+```json
+{
+  "id": "<uuid>",
+  "target": "+15550101",
+  "target_type": "phone",
+  "location": "California",
+  "case_status": "open",
+  "notes": "Called claiming to be the IRS.",
+  "scan_date": "2026-12-12T..."
+}
+```
+
+Errors: `400` invalid target/target_type/location/notes. `502`
+could not write to Supabase. No `401` — this endpoint takes no token.
+
 ### POST /number/log
 
 Phone Number Module (Phase 1.4): log one sighting of an inbound
@@ -516,7 +628,7 @@ do not exist yet.
 | 400 | Invalid input (bad target, bad target_type, evidence too long). |
 | 401 | Missing or wrong bearer token. |
 | 422 | Missing/invalid query parameter or request body. |
-| 502 | Supabase write/read failed (only for `/scam/report` and the `/number/*` endpoints; for `/number/*` it also means the number tables do not exist yet — run `number-log-two-tables.sql`). |
+| 502 | Supabase write/read failed (for `/scam/report`, `/scam/reports`, and the `/number/*` endpoints; for `/number/*` it also means the number tables do not exist yet — run `number-log-two-tables.sql`). |
 | 503 | A scan tool is unavailable (returned inside a scan `result`, not as HTTP 503). |
 
 ## Rate / concurrency limits
