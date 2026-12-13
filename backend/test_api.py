@@ -96,6 +96,14 @@ def main():
                     headers={"apikey": _sb_key,
                              "Authorization": f"Bearer {_sb_key}"},
                 )
+            # scam_reports test rows (fictional 555-01xx) from any
+            # prior run, so repeated runs are idempotent.
+            _sb_client.delete(
+                f"{_sb_url}/rest/v1/scam_reports",
+                params={"target": "ilike.+155501%"},
+                headers={"apikey": _sb_key,
+                         "Authorization": f"Bearer {_sb_key}"},
+            )
             _sb_client.close()
         except Exception:
             pass
@@ -421,6 +429,83 @@ def main():
                           "evidence": "x" * 5000},
                     headers=auth_headers())
     check("report evidence too long -> 400", r.status_code == 400, f"got {r.status_code}")
+
+    # --- /scam/reports (public, no token) ---
+    # Read path: unknown 555 target -> empty list, 200, no auth needed.
+    r = client.get("/scam/reports", params={"target": "+15550199"})
+    body = r.json() if r.status_code == 200 else {}
+    check("reports unknown target -> 200 empty",
+          r.status_code == 200 and body.get("reports") == [],
+          f"got {r.status_code} {body.get('reports')}")
+    # Read path: known real row (Dec 9, 2026) -> returned, no auth.
+    r = client.get("/scam/reports", params={"target": "+18337924419"})
+    body = r.json() if r.status_code == 200 else {}
+    rows = body.get("reports") or []
+    check("reports known target -> row returned",
+          r.status_code == 200 and len(rows) >= 1
+          and rows[0].get("target") == "+18337924419",
+          f"got {r.status_code} rows={len(rows)}")
+    # Open cases: public, returns a list containing the known row.
+    r = client.get("/scam/reports/open")
+    body = r.json() if r.status_code == 200 else {}
+    rows = body.get("reports") or []
+    check("reports open -> list with known row",
+          r.status_code == 200 and isinstance(rows, list)
+          and any(x.get("target") == "+18337924419" for x in rows),
+          f"got {r.status_code} rows={len(rows)}")
+
+    # --- /scam/reports validation (public, no token needed) ---
+    r = client.post("/scam/reports",
+                    json={"target": "x", "target_type": "bogus"})
+    check("reports bad target_type -> 400", r.status_code == 400, f"got {r.status_code}")
+    r = client.post("/scam/reports",
+                    json={"target": "not-a-phone", "target_type": "phone"})
+    check("reports bad phone target -> 400", r.status_code == 400, f"got {r.status_code}")
+    r = client.post("/scam/reports",
+                    json={"target": "example.com", "target_type": "domain",
+                          "notes": "x" * 5000})
+    check("reports notes too long -> 400", r.status_code == 400, f"got {r.status_code}")
+
+    # --- /scam/reports round-trip (synthetic 555) + cleanup ---
+    r = client.post("/scam/reports",
+                    json={"target": "+15550101", "target_type": "phone",
+                          "location": "California",
+                          "notes": "[TEST] synthetic report for validation battery"})
+    ok = r.status_code == 200
+    body = r.json() if ok else {}
+    new_id = body.get("id")
+    check("reports synthetic phone 200 + id", ok and bool(new_id),
+          f"got {r.status_code} id={new_id}")
+    check("reports case_status forced open",
+          body.get("case_status") == "open",
+          f"got {body.get('case_status')}")
+    r = client.get("/scam/reports", params={"target": "+15550101"})
+    body = r.json() if r.status_code == 200 else {}
+    rows = body.get("reports") or []
+    check("reports after insert -> row found",
+          r.status_code == 200 and len(rows) >= 1
+          and rows[0].get("target") == "+15550101",
+          f"got {r.status_code} rows={len(rows)}")
+    # Cleanup: delete the synthetic row via Supabase REST (service
+    # key) so it never shows as an open case. Loud failure if the
+    # key is unavailable — never leave a test row behind silently.
+    _cleaned = False
+    if _sb_url and _sb_key:
+        try:
+            _sb_client = httpx.Client(timeout=30, trust_env=False,
+                                      proxy=_proxy)
+            _del = _sb_client.delete(
+                f"{_sb_url}/rest/v1/scam_reports",
+                params={"id": f"eq.{new_id}"} if new_id else {"target": "eq.+15550101"},
+                headers={"apikey": _sb_key,
+                         "Authorization": f"Bearer {_sb_key}"},
+            )
+            _cleaned = _del.status_code in (200, 204)
+            _sb_client.close()
+        except Exception:
+            _cleaned = False
+    check("reports synthetic row cleaned up", _cleaned,
+          "service key unavailable" if not (_sb_url and _sb_key) else "delete failed")
 
     # --- Phone Number Module (Phase 1.4) ---
     # All test numbers are the reserved fictional 555-0100..0199 block.
